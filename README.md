@@ -35,7 +35,7 @@ runtime dependencies beyond Python 3.11+, `git`, and `gh`.
      when authored by a trusted collaborator (or uses the local / `herdr --machine` fast path).
 5. **Guarded shared-branch landing**:
    - `herdr-kanban done <issue>` fetches `origin/<target-branch>`, rebases the worktree, runs the
-     board's `check_command`, fast-forward pushes to `origin/<target-branch>` (or pauses in
+     board's `check_command` (stopped after `check_timeout_minutes`, default 60), fast-forward pushes to `origin/<target-branch>` (or pauses in
      `Review` when gated), moves the card to `Done`, and closes the GitHub Issue immediately.
 
 ---

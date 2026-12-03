@@ -68,6 +68,23 @@ class ClaimRaceLostError(KanbanError):
     """Raised when a simultaneous claim won on GitHub comment ordering."""
 
 
+def _check_timed_out(
+    check_command: str, seconds: int, wt: Path, cli_ref: str, exc: subprocess.TimeoutExpired
+) -> str:
+    output = "\n".join(
+        (part.decode(errors="replace") if isinstance(part, bytes) else part).strip()
+        for part in (exc.stdout, exc.stderr)
+        if part
+    )
+    tail = "\n".join(output.splitlines()[-35:])
+    return (
+        f"Check command `{check_command}` did not finish within {seconds // 60} min {seconds % 60} s "
+        f"and was stopped; nothing was pushed. Raise `check_timeout_minutes` for this repository "
+        f"in .herdr-kanban.toml, or set {config.CHECK_TIMEOUT_ENV} (seconds), then re-run "
+        f"`herdr-kanban done {cli_ref}` in {wt}." + (f"\n{tail}" if tail else "")
+    )
+
+
 class LandingGateError(KanbanError):
     """Raised when rebase, check_command, or fast-forward push cannot complete."""
 
@@ -2569,6 +2586,7 @@ class KanbanEngine:
         remote = code_entry.effective_remote(ctx.board)
         target = code_entry.effective_branch(ctx.board)
         check_cmd = code_entry.effective_check(ctx.board)
+        check_timeout = code_entry.effective_check_timeout_seconds(ctx.board)
         self.git.fetch_branch(wt, remote, target)
         ahead = self.git.commit_count_ahead(wt, f"{remote}/{target}")
         if ahead == 0 and main_code_root.is_dir() and (main_code_root / ".git").exists():
@@ -2596,7 +2614,7 @@ class KanbanEngine:
 
         needs_review = (ctx.board.require_review or (local_claim and local_claim.risk_gate)) and not approve
         if needs_review:
-            self._rebase_and_verify(wt, remote, target, check_cmd, cli_ref)
+            self._rebase_and_verify(wt, remote, target, check_cmd, cli_ref, check_timeout)
             schema, tickets = self.refresh_board(ctx)
             ticket = self._find_board_ticket(tickets, entry, issue_number, ctx.is_multi_repo)
             if ticket and ticket.project_item_id:
@@ -2627,7 +2645,7 @@ class KanbanEngine:
         pushed = False
         last_push_err = ""
         for _attempt in range(3):
-            self._rebase_and_verify(wt, remote, target, check_cmd, cli_ref)
+            self._rebase_and_verify(wt, remote, target, check_cmd, cli_ref, check_timeout)
             if ahead == 0 and allow_empty:
                 pushed = True
                 break
@@ -3027,6 +3045,7 @@ class KanbanEngine:
         target: str,
         check_command: str,
         cli_ref: str,
+        check_timeout: int = config.DEFAULT_CHECK_TIMEOUT_MINUTES * 60,
     ) -> None:
         rebase = self.git.rebase_onto_target(wt, remote, target)
         if not rebase.ok:
@@ -3037,14 +3056,18 @@ class KanbanEngine:
                 f"`herdr-kanban done {cli_ref}`.\n{rebase.output}"
             )
         if check_command:
-            proc = subprocess.run(
-                check_command,
-                shell=True,
-                cwd=str(wt),
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
+            try:
+                proc = subprocess.run(
+                    check_command,
+                    shell=True,
+                    cwd=str(wt),
+                    capture_output=True,
+                    text=True,
+                    timeout=check_timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                message = _check_timed_out(check_command, check_timeout, wt, cli_ref, exc)
+                raise LandingGateError(message) from None
             if proc.returncode != 0:
                 combined = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p)
                 tail = "\n".join(combined.splitlines()[-35:])

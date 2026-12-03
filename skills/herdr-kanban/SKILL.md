@@ -117,7 +117,8 @@ herdr-kanban done 42 --summary "Implemented parser and added unit tests"
 
 `done` automatically:
 1. Fetches `origin/<target_branch>` and rebases your worktree onto the latest commits.
-2. Runs the board's configured `check_command` (if any).
+2. Runs the board's configured `check_command` (if any), for at most `check_timeout_minutes`
+   (default 60; `HERDR_KANBAN_CHECK_TIMEOUT=<seconds>` overrides it for one run).
    - If rebase conflicts or tests fail, `done` exits non-zero with details—fix the conflict or
      failing test in your worktree and run `herdr-kanban done 42` again.
    - If you are genuinely blocked on a human decision, run `herdr-kanban triage 42 --column blocked`

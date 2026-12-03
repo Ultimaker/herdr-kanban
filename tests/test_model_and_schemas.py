@@ -371,3 +371,41 @@ def test_extract_ticket_builds_and_short_versions() -> None:
     assert reloaded.release_trains["app"].project_field == "App Build"
     assert reloaded.release_trains["app"].aliases == ["client"]
 
+
+
+def test_check_timeout_defaults_to_an_hour_and_a_repository_may_set_its_own(monkeypatch) -> None:
+    monkeypatch.delenv(config.CHECK_TIMEOUT_ENV, raising=False)
+    schema = _load_schema("board-config.v1.json")
+    parsed = tomllib.loads(
+        """
+[board]
+project_owner = "team"
+project_number = 3
+target_branch = "main"
+
+[repos.app]
+owner = "team"
+repo = "app"
+path = "app"
+check_timeout_minutes = 120
+
+[repos.lib]
+owner = "team"
+repo = "lib"
+path = "lib"
+"""
+    )
+    jsonschema.validate(parsed, schema)
+    cfg = config.BoardConfig.from_mapping(parsed)
+    assert cfg.check_timeout_minutes == 60
+    assert cfg.repos["app"].effective_check_timeout_seconds(cfg) == 7200
+    assert cfg.repos["lib"].effective_check_timeout_seconds(cfg) == 3600
+
+    rendered = tomllib.loads(config.render_board_config_toml(cfg))
+    jsonschema.validate(rendered, schema)
+    assert rendered["repos"]["app"]["check_timeout_minutes"] == 120
+    assert "check_timeout_minutes" not in rendered["repos"]["lib"]
+    assert "check_timeout_minutes" not in rendered["board"]
+
+    monkeypatch.setenv(config.CHECK_TIMEOUT_ENV, "90")
+    assert cfg.repos["app"].effective_check_timeout_seconds(cfg) == 90

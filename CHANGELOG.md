@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Configurable Landing-Check Timeout (`config.py`, `engine.py`, `schema/board-config.v1.json`)**:
+  - `herdr-kanban done` stopped every `check_command` after a fixed 600 s, which a full build and test suite of a large C++ project exceeds on a busy build machine. The limit is now `check_timeout_minutes` (default 60) on `[board]`, overridable per `[repos.<alias>]`, and `HERDR_KANBAN_CHECK_TIMEOUT` (seconds) overrides both for one run.
+  - A check that runs out of time raises a `LandingGateError` naming the limit, saying nothing was pushed and how to raise it, instead of a `subprocess.TimeoutExpired` traceback.
+
 ## 0.5.3 (2026-11-28)
 
 - **Privacy-Safe GitHub Polling, Cache & Claim-GC Telemetry Counters (`state.py`, `github.py`, `engine.py`, `daemon.py`, `tui.py`, `cli.py`, `mods/herdr-kanban/main.js`)**:
