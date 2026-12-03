@@ -38,6 +38,31 @@ def user_settings_path() -> Path:
     return plugin_config_dir() / "settings.toml"
 
 
+# How long `herdr-kanban done` lets the landing check run before giving up. A full build
+# and test suite of a large project on a busy build machine takes well over ten minutes.
+DEFAULT_CHECK_TIMEOUT_MINUTES = 60
+CHECK_TIMEOUT_ENV = "HERDR_KANBAN_CHECK_TIMEOUT"
+
+
+def _minutes(value: object, default: int) -> int:
+    try:
+        minutes = int(value) if value not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+    return minutes if minutes > 0 else default
+
+
+def check_timeout_seconds(minutes: int) -> int:
+    """The landing check's limit: `HERDR_KANBAN_CHECK_TIMEOUT` seconds if set, else `minutes`."""
+    raw = os.environ.get(CHECK_TIMEOUT_ENV, "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, minutes or DEFAULT_CHECK_TIMEOUT_MINUTES) * 60
+
+
 @dataclass(slots=True)
 class RepoEntry:
     alias: str
@@ -47,6 +72,7 @@ class RepoEntry:
     target_branch: str = ""
     remote: str = ""
     check_command: str = ""
+    check_timeout_minutes: int = 0
 
     @property
     def slug(self) -> str:
@@ -64,6 +90,9 @@ class RepoEntry:
 
     def effective_check(self, board: BoardConfig) -> str:
         return self.check_command if self.check_command else board.check_command
+
+    def effective_check_timeout_seconds(self, board: BoardConfig) -> int:
+        return check_timeout_seconds(self.check_timeout_minutes or board.check_timeout_minutes)
 
 
 @dataclass(slots=True)
@@ -147,6 +176,7 @@ class BoardConfig:
     issues_repo: str = ""
     remote: str = "origin"
     check_command: str = ""
+    check_timeout_minutes: int = DEFAULT_CHECK_TIMEOUT_MINUTES
     lease_ttl_minutes: int = 30
     require_review: bool = False
     auto_ready_deposits: bool = False
@@ -212,6 +242,7 @@ class BoardConfig:
                         target_branch=str(entry.get("target_branch") or "").strip(),
                         remote=str(entry.get("remote") or "").strip(),
                         check_command=str(entry.get("check_command") or "").strip(),
+                        check_timeout_minutes=_minutes(entry.get("check_timeout_minutes"), 0),
                     )
 
         facets_map: dict[str, FacetSpec] = {}
@@ -282,6 +313,7 @@ class BoardConfig:
             issues_repo=str(board.get("issues_repo") or "").strip(),
             remote=str(board.get("remote") or "origin").strip() or "origin",
             check_command=str(board.get("check_command") or "").strip(),
+            check_timeout_minutes=_minutes(board.get("check_timeout_minutes"), DEFAULT_CHECK_TIMEOUT_MINUTES),
             lease_ttl_minutes=max(5, int(board.get("lease_ttl_minutes") or 30)),
             require_review=bool(board.get("require_review", False)),
             auto_ready_deposits=bool(board.get("auto_ready_deposits", False)),
@@ -467,6 +499,8 @@ def render_board_config_toml(cfg: BoardConfig) -> str:
         lines.append(f"issues_repo = {_toml_quote(cfg.issues_repo)}")
     if cfg.check_command:
         lines.append(f"check_command = {_toml_quote(cfg.check_command)}")
+    if cfg.check_timeout_minutes != DEFAULT_CHECK_TIMEOUT_MINUTES:
+        lines.append(f"check_timeout_minutes = {cfg.check_timeout_minutes}")
     lines.extend(
         [
             f"lease_ttl_minutes = {cfg.lease_ttl_minutes}",
@@ -564,5 +598,7 @@ def render_board_config_toml(cfg: BoardConfig) -> str:
             lines.append(f"remote = {_toml_quote(entry.remote)}")
         if entry.check_command:
             lines.append(f"check_command = {_toml_quote(entry.check_command)}")
+        if entry.check_timeout_minutes:
+            lines.append(f"check_timeout_minutes = {entry.check_timeout_minutes}")
 
     return "\n".join(lines) + "\n"
