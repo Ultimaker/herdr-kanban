@@ -506,6 +506,7 @@ def record_telemetry_counter(
     singleflight_coalesced: int = 0,
     claims_gc_reaped: int = 0,
     rate_limit_errors: int = 0,
+    server_errors: int = 0,
     version: str = "",
 ) -> None:
     """Atomically increment monotonic per-`<Owner>/<Repo>` GitHub polling & cache counters."""
@@ -521,6 +522,7 @@ def record_telemetry_counter(
             singleflight_coalesced,
             claims_gc_reaped,
             rate_limit_errors,
+            server_errors,
         )
     ):
         return
@@ -557,6 +559,7 @@ def record_telemetry_counter(
             ("singleflight_coalesced", singleflight_coalesced),
             ("claims_gc_reaped", claims_gc_reaped),
             ("rate_limit_errors", rate_limit_errors),
+            ("server_errors", server_errors),
         ):
             cur_val = int(entry.get(field_name) or 0)
             entry[field_name] = cur_val + max(0, int(delta))

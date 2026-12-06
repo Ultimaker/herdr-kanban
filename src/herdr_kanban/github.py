@@ -53,6 +53,28 @@ def _is_rate_limit_text(detail: str) -> bool:
     )
 
 
+def _is_transient_server_error(detail: str) -> bool:
+    """Detect transient GitHub 5xx / GraphQL gateway timeout errors safe to retry on reads."""
+    lowered = detail.lower()
+    return (
+        "http 502" in lowered
+        or "http 503" in lowered
+        or "http 504" in lowered
+        or "502 bad gateway" in lowered
+        or "503 service unavailable" in lowered
+        or "504 gateway timeout" in lowered
+        or "something went wrong while executing your query" in lowered
+        or "this may be the result of a timeout" in lowered
+        or "upstream request timeout" in lowered
+        or "connection reset by peer" in lowered
+    )
+
+
+TRANSIENT_RETRY_DELAYS_SEC: tuple[float, ...] = (0.5, 1.5, 3.0)
+BOARD_PAGE_SIZE = 40
+BOARD_FALLBACK_PAGE_SIZE = 20
+
+
 _REPOS_ENDPOINT_RE = re.compile(r"^/?repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/|\?|$)")
 
 
@@ -133,45 +155,8 @@ def default_gh_runner(args: list[str], stdin_data: str | None = None) -> subproc
     )
 
 
-_PROJECT_FIELDS_FRAGMENT = """
-fragment ProjectFields on ProjectV2 {
-  id
-  number
-  title
-  url
-  field(name: "Status") {
-    ... on ProjectV2SingleSelectField {
-      id
-      name
-      options {
-        id
-        name
-      }
-    }
-  }
-  priorityField: field(name: $priorityField) {
-    ... on ProjectV2SingleSelectField {
-      id
-      name
-      options {
-        id
-        name
-      }
-    }
-  }
-  fields(first: 25) {
-    nodes {
-      ... on ProjectV2Field {
-        id
-        name
-      }
-      ... on ProjectV2SingleSelectField {
-        id
-        name
-      }
-    }
-  }
-  items(first: 100, after: $cursor) {
+_PROJECT_ITEMS_BODY = """
+  items(first: 40, after: $cursor) {
     pageInfo {
       hasNextPage
       endCursor
@@ -230,7 +215,7 @@ fragment ProjectFields on ProjectV2 {
             name
             owner { login }
           }
-          comments(last: 5) {
+          comments(last: 3) {
             totalCount
             nodes {
               databaseId
@@ -243,8 +228,63 @@ fragment ProjectFields on ProjectV2 {
       }
     }
   }
+"""
+
+_PROJECT_FIELDS_FRAGMENT = (
+    """
+fragment ProjectFields on ProjectV2 {
+  id
+  number
+  title
+  url
+  field(name: "Status") {
+    ... on ProjectV2SingleSelectField {
+      id
+      name
+      options {
+        id
+        name
+      }
+    }
+  }
+  priorityField: field(name: $priorityField) {
+    ... on ProjectV2SingleSelectField {
+      id
+      name
+      options {
+        id
+        name
+      }
+    }
+  }
+  fields(first: 25) {
+    nodes {
+      ... on ProjectV2Field {
+        id
+        name
+      }
+      ... on ProjectV2SingleSelectField {
+        id
+        name
+      }
+    }
+  }
+"""
+    + _PROJECT_ITEMS_BODY
+    + """
 }
 """
+)
+
+_PROJECT_PAGE_FRAGMENT = (
+    """
+fragment ProjectItemsPage on ProjectV2 {
+"""
+    + _PROJECT_ITEMS_BODY
+    + """
+}
+"""
+)
 
 PROJECT_BOARD_QUERY = (
     """
@@ -260,6 +300,19 @@ query($owner: String!, $number: Int!, $cursor: String, $priorityField: String!) 
     + _PROJECT_FIELDS_FRAGMENT
 )
 
+PROJECT_BOARD_PAGE_QUERY = (
+    """
+query($owner: String!, $number: Int!, $cursor: String, $priorityField: String!) {
+  organization(login: $owner) {
+    projectV2(number: $number) {
+      ...ProjectItemsPage
+    }
+  }
+}
+"""
+    + _PROJECT_PAGE_FRAGMENT
+)
+
 USER_PROJECT_BOARD_QUERY = (
     """
 query($owner: String!, $number: Int!, $cursor: String, $priorityField: String!) {
@@ -272,6 +325,19 @@ query($owner: String!, $number: Int!, $cursor: String, $priorityField: String!) 
 }
 """
     + _PROJECT_FIELDS_FRAGMENT
+)
+
+USER_PROJECT_BOARD_PAGE_QUERY = (
+    """
+query($owner: String!, $number: Int!, $cursor: String, $priorityField: String!) {
+  user(login: $owner) {
+    projectV2(number: $number) {
+      ...ProjectItemsPage
+    }
+  }
+}
+"""
+    + _PROJECT_PAGE_FRAGMENT
 )
 
 LIST_PROJECTS_QUERY = """
@@ -340,8 +406,13 @@ mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
 
 
 class GitHubClient:
-    def __init__(self, runner: GhRunner = default_gh_runner) -> None:
+    def __init__(
+        self,
+        runner: GhRunner = default_gh_runner,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._run = runner
+        self._sleep = sleep_fn
         self._user_cache: str | None = None
         self._collab_cache: dict[tuple[str, str], set[str]] = {}
         self._owner_kind_cache: dict[str, str] = {}
@@ -396,37 +467,67 @@ class GitHubClient:
         is_graphql = len(args) >= 2 and args[0] == "api" and args[1] == "graphql"
         proc = self._run(args, stdin_text)
         rate_err = 0
+        server_err = 0
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             if _is_rate_limit_text(detail):
                 rate_err = 1
+            if _is_transient_server_error(detail):
+                server_err = 1
         if repo_key and args and args[0] == "api":
             state.record_telemetry_counter(
                 repo_key,
                 rest_calls=0 if is_graphql else 1,
                 graphql_calls=1 if is_graphql else 0,
                 rate_limit_errors=rate_err,
+                server_errors=server_err,
             )
         return proc, repo_key
+
+    @staticmethod
+    def _is_idempotent_read(args: list[str], payload: dict[str, Any] | None) -> bool:
+        if len(args) >= 2 and args[0] == "api" and args[1] == "graphql":
+            query_text = str((payload or {}).get("query") or "").lstrip()
+            return not query_text.startswith("mutation")
+        for idx, tok in enumerate(args):
+            if tok in ("-X", "--method") and idx + 1 < len(args):
+                return args[idx + 1].upper() == "GET"
+            if tok.startswith("--method="):
+                return tok.split("=", 1)[1].upper() == "GET"
+        return payload is None
 
     def _gh_json(
         self,
         args: list[str],
         *,
         payload: dict[str, Any] | None = None,
+        retry_transient: bool | None = None,
     ) -> Any:
         stdin_text = json.dumps(payload) if payload is not None else None
         final_args = list(args)
         if payload is not None and "--input" not in final_args:
             final_args.extend(["--input", "-"])
-        proc, _ = self._run_api(final_args, stdin_text, payload=payload)
-        if proc.returncode != 0:
+        can_retry = (
+            self._is_idempotent_read(args, payload)
+            if retry_transient is None
+            else retry_transient
+        )
+        delays: tuple[float, ...] = TRANSIENT_RETRY_DELAYS_SEC if can_retry else ()
+        attempt = 0
+        while True:
+            proc, _ = self._run_api(final_args, stdin_text, payload=payload)
+            if proc.returncode == 0:
+                break
             detail = (proc.stderr or proc.stdout).strip()
             if _is_missing_project_scope_error(detail):
                 raise GitHubError(
                     "GitHub token is missing Projects v2 permissions (`project` / `read:project`). "
                     "Run: `gh auth refresh -s project,read:project`"
                 )
+            if attempt < len(delays) and _is_transient_server_error(detail):
+                self._sleep(delays[attempt])
+                attempt += 1
+                continue
             raise GitHubError(f"gh {' '.join(args[:3])} failed: {detail}")
         text = proc.stdout.strip()
         if not text:
@@ -438,20 +539,30 @@ class GitHubClient:
 
     def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         payload = {"query": query, "variables": variables}
-        resp = self._gh_json(["api", "graphql"], payload=payload)
-        if isinstance(resp, dict) and resp.get("errors"):
-            messages = "; ".join(str(e.get("message", e)) for e in resp["errors"])
-            if _is_rate_limit_text(messages):
+        can_retry = not query.lstrip().startswith("mutation")
+        delays: tuple[float, ...] = TRANSIENT_RETRY_DELAYS_SEC if can_retry else ()
+        attempt = 0
+        while True:
+            resp = self._gh_json(["api", "graphql"], payload=payload, retry_transient=can_retry)
+            if isinstance(resp, dict) and resp.get("errors"):
+                messages = "; ".join(str(e.get("message", e)) for e in resp["errors"])
                 repo_key = self._infer_api_repo_key(["api", "graphql"], payload=payload)
-                if repo_key:
+                if _is_rate_limit_text(messages) and repo_key:
                     state.record_telemetry_counter(repo_key, rate_limit_errors=1)
-            if _is_missing_project_scope_error(messages):
-                raise GitHubError(
-                    "GitHub token is missing Projects v2 permissions (`project` / `read:project`). "
-                    "Run: `gh auth refresh -s project,read:project`"
-                )
-            raise GitHubError(f"GitHub GraphQL error: {messages}")
-        return resp.get("data") or {} if isinstance(resp, dict) else {}
+                if _is_transient_server_error(messages):
+                    if repo_key:
+                        state.record_telemetry_counter(repo_key, server_errors=1)
+                    if attempt < len(delays):
+                        self._sleep(delays[attempt])
+                        attempt += 1
+                        continue
+                if _is_missing_project_scope_error(messages):
+                    raise GitHubError(
+                        "GitHub token is missing Projects v2 permissions (`project` / `read:project`). "
+                        "Run: `gh auth refresh -s project,read:project`"
+                    )
+                raise GitHubError(f"GitHub GraphQL error: {messages}")
+            return resp.get("data") or {} if isinstance(resp, dict) else {}
 
     def auth_check(self) -> tuple[bool, str]:
         proc = self._run(["auth", "status"], None)
@@ -521,26 +632,43 @@ class GitHubClient:
                 "cursor": cursor,
                 "priorityField": priority_field or "Priority",
             }
+            org_query = PROJECT_BOARD_QUERY if schema is None else PROJECT_BOARD_PAGE_QUERY
+            user_query = USER_PROJECT_BOARD_QUERY if schema is None else USER_PROJECT_BOARD_PAGE_QUERY
+
+            def _run_board_page(query_str: str) -> dict[str, Any]:
+                try:
+                    return self.graphql(query_str, variables)
+                except GitHubError as exc:
+                    if _is_transient_server_error(str(exc)):
+                        smaller_query = query_str.replace(
+                            f"items(first: {BOARD_PAGE_SIZE},",
+                            f"items(first: {BOARD_FALLBACK_PAGE_SIZE},",
+                            1,
+                        )
+                        if smaller_query != query_str:
+                            return self.graphql(smaller_query, variables)
+                    raise
+
             if owner_kind == "organization":
                 try:
-                    data = self.graphql(PROJECT_BOARD_QUERY, variables)
+                    data = _run_board_page(org_query)
                     owner_node = data.get("organization") or data.get("repositoryOwner") or {}
                     proj = owner_node.get("projectV2")
                 except GitHubError as exc:
                     if cursor is None and "could not resolve to an organization" in str(exc).lower():
                         owner_kind = "user"
-                        data = self.graphql(USER_PROJECT_BOARD_QUERY, variables)
+                        data = _run_board_page(user_query)
                         owner_node = data.get("user") or data.get("repositoryOwner") or {}
                         proj = owner_node.get("projectV2")
                     else:
                         raise
                 if not isinstance(proj, dict) and cursor is None:
                     owner_kind = "user"
-                    data = self.graphql(USER_PROJECT_BOARD_QUERY, variables)
+                    data = _run_board_page(user_query)
                     owner_node = data.get("user") or data.get("repositoryOwner") or {}
                     proj = owner_node.get("projectV2")
             else:
-                data = self.graphql(USER_PROJECT_BOARD_QUERY, variables)
+                data = _run_board_page(user_query)
                 owner_node = data.get("user") or data.get("repositoryOwner") or {}
                 proj = owner_node.get("projectV2")
 

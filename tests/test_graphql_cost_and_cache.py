@@ -340,3 +340,161 @@ def test_gpui_mod_throttles_background_polling_and_backs_off_on_rate_limit() -> 
     assert "rate limit" in main_js.lower()
 
 
+def test_graphql_retries_transient_502_on_reads_and_records_server_errors(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """Transient HTTP 502/503/504 on read queries must retry with backoff and count server_errors; mutations must not retry."""
+    import pytest
+    from herdr_kanban import state as hk_state
+    from herdr_kanban.github import GitHubError
+
+    monkeypatch.setenv("HERDR_KANBAN_STATE_DIR", str(tmp_path / "state"))
+    sleeps: list[float] = []
+    calls = 0
+
+    def flaky_read_runner(args: list[str], stdin_data: str | None) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="gh: HTTP 502")
+        return subprocess.CompletedProcess(
+            args=args,
+            returncode=0,
+            stdout=json.dumps({"data": {"ok": True}}),
+            stderr="",
+        )
+
+    client = GitHubClient(runner=flaky_read_runner, sleep_fn=sleeps.append)
+    client.set_telemetry_owner("Ultimaker", "unimotion")
+    data = client.graphql("query($owner: String!) { viewer { login } }", {"owner": "Ultimaker"})
+    assert data == {"ok": True}
+    assert calls == 3
+    assert len(sleeps) == 2
+
+    counters = hk_state.load_telemetry_counters()
+    entry = counters["repos"]["Ultimaker/__project__"]
+    assert entry["server_errors"] == 2
+    assert entry["graphql_calls"] == 3
+
+    # Mutations must NOT be retried on HTTP 502
+    mut_calls = 0
+    mut_sleeps: list[float] = []
+
+    def failing_mutation_runner(
+        args: list[str], stdin_data: str | None
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal mut_calls
+        mut_calls += 1
+        return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="gh: HTTP 502")
+
+    mut_client = GitHubClient(runner=failing_mutation_runner, sleep_fn=mut_sleeps.append)
+    with pytest.raises(GitHubError, match="HTTP 502"):
+        mut_client.graphql("mutation($id: ID!) { deleteIssue(input: {issueId: $id}) { clientMutationId } }", {"id": "1"})
+    assert mut_calls == 1
+    assert mut_sleeps == []
+
+
+def test_fetch_board_uses_schema_split_pages_and_adaptive_page_size_fallback() -> None:
+    """Page 2+ omits project schema fields, and persistent 502s fall back to smaller page size."""
+    seen_queries: list[str] = []
+
+    def make_item(num: int) -> dict[str, Any]:
+        return {
+            "id": f"PVTI_{num}",
+            "fieldValueByName": {"name": "Ready", "optionId": "O1"},
+            "priorityValue": None,
+            "fieldValues": {"nodes": []},
+            "content": {
+                "id": f"I_{num}",
+                "number": num,
+                "title": f"Ticket {num}",
+                "body": "Body",
+                "state": "OPEN",
+                "url": f"https://github.com/Ultimaker/unimotion/issues/{num}",
+                "updatedAt": "2026-12-06T00:00:00Z",
+                "author": {"login": "alice"},
+                "assignees": {"nodes": []},
+                "labels": {"nodes": []},
+                "milestone": None,
+                "repository": {"name": "unimotion", "owner": {"login": "Ultimaker"}},
+                "comments": {"totalCount": 0, "nodes": []},
+            },
+        }
+
+    def fake_runner(args: list[str], stdin_data: str | None) -> subprocess.CompletedProcess[str]:
+        payload = json.loads(stdin_data or "{}")
+        q = payload["query"]
+        cursor = payload["variables"].get("cursor")
+        seen_queries.append(q)
+        if cursor is None:
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "data": {
+                            "organization": {
+                                "projectV2": {
+                                    "id": "PVT_1",
+                                    "number": 7,
+                                    "title": "Board",
+                                    "url": "https://github.com/orgs/Ultimaker/projects/7",
+                                    "field": {
+                                        "id": "F_STATUS",
+                                        "name": "Status",
+                                        "options": [{"id": "O1", "name": "Ready"}],
+                                    },
+                                    "priorityField": None,
+                                    "fields": {"nodes": []},
+                                    "items": {
+                                        "pageInfo": {"hasNextPage": True, "endCursor": "CUR_2"},
+                                        "nodes": [make_item(1)],
+                                    },
+                                }
+                            }
+                        }
+                    }
+                ),
+                stderr="",
+            )
+        # On page 2, fail every items(first: 40) attempt with 502; succeed on fallback items(first: 20)
+        if "items(first: 40," in q:
+            return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="gh: HTTP 502")
+        assert "items(first: 20," in q
+        assert "fields(first: 25)" not in q
+        return subprocess.CompletedProcess(
+            args=args,
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "data": {
+                        "organization": {
+                            "projectV2": {
+                                "items": {
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                    "nodes": [make_item(2)],
+                                }
+                            }
+                        }
+                    }
+                }
+            ),
+            stderr="",
+        )
+
+    client = GitHubClient(runner=fake_runner, sleep_fn=lambda _s: None)
+    schema, tickets = client.fetch_board(
+        project_owner="Ultimaker",
+        project_number=7,
+        repo_owner="Ultimaker",
+        repo_name="unimotion",
+        column_map={"ready": "Ready"},
+    )
+    assert schema.project_id == "PVT_1"
+    assert [t.number for t in tickets] == [1, 2]
+    assert "fields(first: 25)" in seen_queries[0]
+    assert "fields(first: 25)" not in seen_queries[-1]
+    assert "items(first: 20," in seen_queries[-1]
+
+
+
