@@ -230,7 +230,7 @@ class GitClient:
         create_if_missing: bool = False,
     ) -> str:
         """Fetch `remote` and align `repo_dir` onto `branch` for multi-repo `sync-repos`."""
-        self._git("fetch", "--quiet", remote, cwd=repo_dir, check=False)
+        self._git("fetch", "--ipv4", "--quiet", remote, cwd=repo_dir, check=False)
         remote_ref = f"refs/remotes/{remote}/{branch}"
         has_remote = (
             self._git("rev-parse", "--verify", "--quiet", remote_ref, cwd=repo_dir, check=False).returncode

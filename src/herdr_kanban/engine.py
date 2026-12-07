@@ -1693,7 +1693,8 @@ class KanbanEngine:
 
     def sync_repos(self, ctx: RepoContext, *, create_branches: bool = False) -> list[dict[str, str]]:
         """Clone missing child repos and check out each repo's shared target branch."""
-        results: list[dict[str, str]] = []
+        from concurrent.futures import ThreadPoolExecutor
+
         base = ctx.umbrella_root or ctx.main_repo_root.parent
         if ctx.is_multi_repo and (base / ".git").exists():
             child_paths = [
@@ -1702,7 +1703,8 @@ class KanbanEngine:
                 if e.resolved_path(base) != base.resolve() and not Path(e.path).is_absolute()
             ]
             self.git.ensure_gitignore_entries(base, child_paths)
-        for entry in ctx.repos.values():
+
+        def _sync_single(entry: config.RepoEntry) -> dict[str, str]:
             dest = entry.resolved_path(base) if ctx.is_multi_repo else ctx.main_repo_root
             cloned = False
             if not (dest / ".git").exists():
@@ -1716,16 +1718,17 @@ class KanbanEngine:
                 branch,
                 create_if_missing=create_branches,
             )
-            results.append(
-                {
-                    "alias": entry.alias,
-                    "repo": f"{entry.owner}/{entry.repo}",
-                    "path": str(dest),
-                    "branch": branch,
-                    "status": f"cloned + {branch_state}" if cloned else branch_state,
-                }
-            )
-        return results
+            return {
+                "alias": entry.alias,
+                "repo": f"{entry.owner}/{entry.repo}",
+                "path": str(dest),
+                "branch": branch,
+                "status": f"cloned + {branch_state}" if cloned else branch_state,
+            }
+
+        entries = list(ctx.repos.values())
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(entries)))) as pool:
+            return list(pool.map(_sync_single, entries))
 
     def _link_siblings_if_multi(
         self,
