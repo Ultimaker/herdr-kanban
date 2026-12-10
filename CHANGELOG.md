@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The Landing Check Says What It Does (`engine.py`)**:
+  - `herdr-kanban done` captured the whole `check_command` output and printed nothing until it ended, so a build and test run of half an hour, or one queued behind other builds, looked like a hang. It now says the check started and its time limit; in a terminal every line of the check's output follows as it comes, and elsewhere (an agent, a log) a line every 5 minutes gives the time so far and the check's latest line, which keeps whole build logs out of an agent's context.
+  - A check out of time is stopped with its whole process group (TERM, then KILL after 5 s), so a build or ssh it started does not run on unseen.
 - **Configurable Landing-Check Timeout (`config.py`, `engine.py`, `schema/board-config.v1.json`)**:
   - `herdr-kanban done` stopped every `check_command` after a fixed 600 s, which a full build and test suite of a large C++ project exceeds on a busy build machine. The limit is now `check_timeout_minutes` (default 60) on `[board]`, overridable per `[repos.<alias>]`, and `HERDR_KANBAN_CHECK_TIMEOUT` (seconds) overrides both for one run.
   - A check that runs out of time raises a `LandingGateError` naming the limit, saying nothing was pushed and how to raise it, instead of a `subprocess.TimeoutExpired` traceback.
