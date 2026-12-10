@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,15 +72,97 @@ class ClaimRaceLostError(KanbanError):
     """Raised when a simultaneous claim won on GitHub comment ordering."""
 
 
-def _check_timed_out(
-    check_command: str, seconds: int, wt: Path, cli_ref: str, exc: subprocess.TimeoutExpired
-) -> str:
-    output = "\n".join(
-        (part.decode(errors="replace") if isinstance(part, bytes) else part).strip()
-        for part in (exc.stdout, exc.stderr)
-        if part
+CHECK_TAIL_LINES = 35
+CHECK_PROGRESS_SECONDS = 300
+
+
+@dataclass(slots=True)
+class CheckRun:
+    """How a landing check ended: its exit code (None when it ran out of time) and its last lines."""
+
+    returncode: int | None
+    tail: list[str]
+
+
+def _run_check(
+    check_command: str,
+    cwd: Path,
+    timeout: int,
+    stream: Any = None,
+    progress_seconds: float = CHECK_PROGRESS_SECONDS,
+) -> CheckRun:
+    """Run the check, saying as it goes what it does, so a long one is not taken for a hang.
+
+    To a terminal every line of its output is passed on as it comes. Elsewhere (an agent,
+    a log) only a line every `progress_seconds`, with the time so far and the latest line,
+    keeps a whole build log out of the reader. Past `timeout` the check's whole process
+    group is stopped, so a build or ssh it started does not run on unseen.
+    """
+    out = stream if stream is not None else sys.stderr
+    live = bool(getattr(out, "isatty", lambda: False)())
+    limit = f"{timeout // 60} min" if timeout >= 60 else f"{timeout} s"
+    print(
+        f"Running the landing check `{check_command}` (up to {limit}); nothing is pushed until it passes.",
+        file=out,
+        flush=True,
     )
-    tail = "\n".join(output.splitlines()[-35:])
+    proc = subprocess.Popen(
+        check_command,
+        shell=True,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    tail: deque[str] = deque(maxlen=CHECK_TAIL_LINES)
+
+    def read() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            tail.append(line.rstrip("\n"))
+            if live:
+                out.write(line)
+                out.flush()
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    started = time.monotonic()
+    while True:
+        left = timeout - (time.monotonic() - started)
+        if left <= 0:
+            # TERM first, so a check's own clean-up (a remote job, a container) can run;
+            # then KILL, for whatever of the group is left.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            reader.join(timeout=5)
+            return CheckRun(None, list(tail))
+        try:
+            proc.wait(timeout=min(progress_seconds, left))
+            break
+        except subprocess.TimeoutExpired:
+            if not live and time.monotonic() - started < timeout:
+                latest = next((line.strip() for line in reversed(tail) if line.strip()), "")
+                minutes = int((time.monotonic() - started) // 60)
+                print(
+                    f"Landing check still running ({minutes} min); "
+                    + (f"latest: {latest[:200]}" if latest else "no output yet"),
+                    file=out,
+                    flush=True,
+                )
+    reader.join(timeout=5)
+    return CheckRun(proc.returncode, list(tail))
+
+
+def _check_timed_out(check_command: str, seconds: int, wt: Path, cli_ref: str, lines: list[str]) -> str:
+    tail = "\n".join(lines).strip()
     return (
         f"Check command `{check_command}` did not finish within {seconds // 60} min {seconds % 60} s "
         f"and was stopped; nothing was pushed. Raise `check_timeout_minutes` for this repository "
@@ -3059,23 +3145,13 @@ class KanbanEngine:
                 f"`herdr-kanban done {cli_ref}`.\n{rebase.output}"
             )
         if check_command:
-            try:
-                proc = subprocess.run(
-                    check_command,
-                    shell=True,
-                    cwd=str(wt),
-                    capture_output=True,
-                    text=True,
-                    timeout=check_timeout,
-                )
-            except subprocess.TimeoutExpired as exc:
-                message = _check_timed_out(check_command, check_timeout, wt, cli_ref, exc)
-                raise LandingGateError(message) from None
-            if proc.returncode != 0:
-                combined = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p)
-                tail = "\n".join(combined.splitlines()[-35:])
+            run = _run_check(check_command, wt, check_timeout)
+            if run.returncode is None:
+                raise LandingGateError(_check_timed_out(check_command, check_timeout, wt, cli_ref, run.tail))
+            if run.returncode != 0:
+                tail = "\n".join(run.tail).strip()
                 raise LandingGateError(
-                    f"Check command `{check_command}` failed (exit {proc.returncode}). "
+                    f"Check command `{check_command}` failed (exit {run.returncode}). "
                     f"Fix the failure in {wt} and re-run `herdr-kanban done {cli_ref}`:\n{tail}"
                 )
 
