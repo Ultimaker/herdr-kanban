@@ -485,3 +485,15 @@ def test_comment_relay_trust_boundary_and_busy_queueing(sandbox_env) -> None:
     assert items3[0].trusted is True
     assert items3[0].delivered is False
     assert len(herdr_fake.notifications) >= 1
+
+
+def test_landing_check_that_runs_too_long_is_stopped_with_a_clear_error(sandbox_env) -> None:
+    repo, _bare, _gh, _herdr, engine = sandbox_env
+    slow = 'python3 -c "import time; time.sleep(30)"'
+    with pytest.raises(LandingGateError) as raised:
+        engine._rebase_and_verify(repo, "origin", "feat/shared", slow, "10", check_timeout=1)
+    message = str(raised.value)
+    assert "did not finish within 0 min 1 s" in message
+    assert "nothing was pushed" in message
+    assert "check_timeout_minutes" in message
+    assert "HERDR_KANBAN_CHECK_TIMEOUT" in message
