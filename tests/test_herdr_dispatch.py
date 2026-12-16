@@ -147,3 +147,52 @@ def test_spawn_legacy_agy_waits_for_tui_and_falls_back_when_idle(monkeypatch, tm
     assert any(c[:2] == ["pane", "wait-output"] for c in legacy_calls)
     assert any(c[:2] == ["pane", "send-text"] and "Kickoff prompt" in c for c in legacy_calls)
     assert any(c[:2] == ["pane", "send-keys"] and "enter" in c for c in legacy_calls)
+
+
+def test_spawn_app_inherits_caller_hc_space_and_respects_no_focus(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HC_TERMINAL_ID", "t12w")
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    monkeypatch.delenv("HERDR_WORKSPACE_ID", raising=False)
+
+    app_calls: list[tuple[str, dict]] = []
+
+    def hc_runner(args, env, timeout):
+        if args[:2] == ["get", "t12w"]:
+            return _raw_ok(
+                {
+                    "address": "t12w",
+                    "state": "live",
+                    "labels": {"herdr.space": "sp_unimotion", "herdr.tab": "tb_parent"},
+                }
+            )
+        return _raw_ok({})
+
+    client = HerdrClient(lambda *a, **kw: _ok({}), hc_runner=hc_runner)
+    monkeypatch.setattr(client, "app_available", lambda: True)
+    monkeypatch.setattr(client, "hc_available", lambda: True)
+
+    def fake_app_do(cmd, payload, timeout=15.0):
+        app_calls.append((cmd, dict(payload)))
+        return {"terminal": "t99", "tab": "tb99", "space": payload.get("space", "")}
+
+    monkeypatch.setattr(client, "app_do", fake_app_do)
+
+    res = client.spawn_ticket_agent(
+        worktree_path=tmp_path,
+        issue_number=1654,
+        title="Compact kanban context",
+        agent_kind="agy",
+        prompt_text="Optimize kanban context",
+        repo_alias="unimotion",
+        focus=False,
+    )
+
+    assert res["workspace_id"] == "sp_unimotion"
+    assert res["pane_id"] == "t99"
+    assert len(app_calls) == 1
+    cmd, payload = app_calls[0]
+    assert cmd == "tab.new"
+    assert payload["space"] == "sp_unimotion"
+    assert payload["focus"] is False

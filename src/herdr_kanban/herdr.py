@@ -545,7 +545,9 @@ class HerdrClient:
                         return self._normalize_hc_agent(t, addr)
         return None
 
-    def _resolve_hc_space_and_tab(self) -> tuple[str, str]:
+    def _resolve_hc_space_and_tab(
+        self, *, fallback_to_app_status: bool = True
+    ) -> tuple[str, str]:
         """Find the active `herdr.space` and `herdr.tab` labels from `HC_TERMINAL_ID` (walking `parent`)."""
         cur = os.environ.get("HC_TERMINAL_ID") or ""
         visited: set[str] = set()
@@ -563,12 +565,13 @@ class HerdrClient:
             parent = info.get("parent")
             cur = str(parent) if isinstance(parent, str) and parent else ""
 
-        st = self.app_status()
-        if isinstance(st, dict):
-            sp = str(st.get("space") or "")
-            tb = str(st.get("tab") or "")
-            if sp:
-                return sp, tb
+        if fallback_to_app_status:
+            st = self.app_status()
+            if isinstance(st, dict):
+                sp = str(st.get("space") or "")
+                tb = str(st.get("tab") or "")
+                if sp:
+                    return sp, tb
         return "", ""
 
     def _prefer_modern_herdr(self) -> bool:
@@ -700,7 +703,12 @@ class HerdrClient:
         agent_argv: list[str],
         prompt_text: str,
         ws: str | None,
+        focus: bool = True,
     ) -> dict[str, str] | None:
+        resolved_ws = ws
+        if not resolved_ws:
+            hc_space, _ = self._resolve_hc_space_and_tab(fallback_to_app_status=False)
+            resolved_ws = hc_space or None
         tab_argv = list(agent_argv)
         if (
             agent_kind == "agy"
@@ -714,15 +722,16 @@ class HerdrClient:
             "folder": str(worktree_path),
             "argv": tab_argv,
             "task": prompt_text,
+            "focus": focus,
         }
-        if ws:
-            tab_payload["space"] = ws
+        if resolved_ws:
+            tab_payload["space"] = resolved_ws
         app_res = self.app_do("tab.new", tab_payload, timeout=15.0)
         if not (isinstance(app_res, dict) and (app_res.get("terminal") or app_res.get("tab"))):
             return None
         term_id = str(app_res.get("terminal") or "")
         tab_id = str(app_res.get("tab") or "")
-        space_id = str(app_res.get("space") or ws or "")
+        space_id = str(app_res.get("space") or resolved_ws or "")
         if term_id and self.hc_available():
             self.hc_call(
                 "label",
@@ -863,6 +872,7 @@ class HerdrClient:
                 agent_argv=agent_argv,
                 prompt_text=prompt_text,
                 ws=ws,
+                focus=focus,
             )
             if app_res is not None:
                 return app_res
