@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.5 (2026-12-18)
+
+- **Pass `-i` (`--prompt-interactive`) for `agy` UI Dispatches (`mods/herdr-kanban/main.js`)**:
+  - Append `"-i"` to `argv` in `claimAndDispatch` and `dispatchWhatsNewAgent` when `kind === "agy"` and a prompt is present so `herdr-app` `tab.new` passes the prompt interactively instead of as a bare positional argument that `agy` rejects.
+
+## 0.5.4 (2026-12-16)
 
 - **The Landing Check Says What It Does (`engine.py`)**:
   - `herdr-kanban done` captured the whole `check_command` output and printed nothing until it ended, so a build and test run of half an hour, or one queued behind other builds, looked like a hang. It now says the check started and its time limit; in a terminal every line of the check's output follows as it comes, and elsewhere (an agent, a log) a line every 5 minutes gives the time so far and the check's latest line, which keeps whole build logs out of an agent's context.

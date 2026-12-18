@@ -130,7 +130,7 @@ wheels = [
 
 [[package]]
 name = "herdr-kanban"
-version = "0.5.3"
+version = "0.5.5"
 source = { virtual = "." }
 
 [package.dev-dependencies]

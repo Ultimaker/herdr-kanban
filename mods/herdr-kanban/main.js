@@ -1745,8 +1745,16 @@ export default class KanbanBoard extends View {
         const prompt = payload.prompt || "";
         const argv =
           Array.isArray(payload.agent_argv) && payload.agent_argv.length > 0
-            ? payload.agent_argv
+            ? [...payload.agent_argv]
             : [kind];
+        if (
+          kind === "agy" &&
+          prompt &&
+          !argv.includes("-i") &&
+          !argv.includes("--prompt-interactive")
+        ) {
+          argv.push("-i");
+        }
         const tabName = `${disp} ${String(ticket.title || "").slice(0, 26)}`.trim();
 
         run("tab.new", {
@@ -1826,16 +1834,25 @@ export default class KanbanBoard extends View {
           return;
         }
         const payload = JSON.parse(res.stdout);
+        const prompt = payload.prompt || "";
         const argv =
           Array.isArray(payload.agent_argv) && payload.agent_argv.length > 0
-            ? payload.agent_argv
+            ? [...payload.agent_argv]
             : [kind];
+        if (
+          kind === "agy" &&
+          prompt &&
+          !argv.includes("-i") &&
+          !argv.includes("--prompt-interactive")
+        ) {
+          argv.push("-i");
+        }
         run("tab.new", {
           name: `What's New (${kind})`,
           space: tgt.spaceId,
           folder: payload.cwd || effectiveCwd,
           argv,
-          task: payload.prompt || "",
+          task: prompt,
         });
         this.statusMessage = `Opened ${kind} tab for What's New briefing`;
         cx.notify();
