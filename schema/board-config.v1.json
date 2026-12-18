@@ -59,6 +59,7 @@
       "properties": {
         "label_prefix": { "type": "string", "default": "release:" },
         "baseline_label": { "type": "string", "default": "release:baseline" },
+        "exclude_domains": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "trains": {
           "type": "object",
           "additionalProperties": {

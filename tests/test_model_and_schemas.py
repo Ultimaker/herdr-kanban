@@ -409,3 +409,63 @@ path = "lib"
 
     monkeypatch.setenv(config.CHECK_TIMEOUT_ENV, "90")
     assert cfg.repos["app"].effective_check_timeout_seconds(cfg) == 90
+
+
+def test_release_exclude_domains_skips_unreleased_fallback_for_meta_tickets() -> None:
+    from types import SimpleNamespace
+    from herdr_kanban.engine import KanbanEngine
+    from herdr_kanban.model import Ticket
+
+    schema = _load_schema("board-config.v1.json")
+    parsed = tomllib.loads(
+        """
+[board]
+project_owner = "Ultimaker"
+project_number = 7
+target_branch = "main"
+
+[releases]
+label_prefix = "release:"
+baseline_label = "release:baseline"
+exclude_domains = ["architecture-dx"]
+
+[releases.trains.cura]
+name = "Cura"
+repos = ["Cura-unimotion"]
+domains = ["cura", "slicing"]
+keywords = ["cura", "CURA-13401"]
+
+[releases.trains.firmware]
+name = "Firmware"
+repos = ["ultimoco"]
+domains = ["rt-control"]
+keywords = ["ultimoco", "EMB-476"]
+"""
+    )
+    jsonschema.validate(parsed, schema)
+    cfg = config.BoardConfig.from_mapping(parsed)
+    assert cfg.release_exclude_domains == ["architecture-dx"]
+    rendered = tomllib.loads(config.render_board_config_toml(cfg))
+    jsonschema.validate(rendered, schema)
+    assert rendered["releases"]["exclude_domains"] == ["architecture-dx"]
+
+    ctx = SimpleNamespace(board=cfg)
+
+    meta_ticket = Ticket(
+        number=1712,
+        title="Synchronize Obsidian Vault and C4 diagrams",
+        body="Mentions CURA-13401 and EMB-476 in body.",
+        labels=["domain:architecture-dx", "type:doc"],
+        target_repo="unimotion",
+    )
+    assert KanbanEngine._infer_ticket_trains(ctx, meta_ticket) == []
+
+    # Tickets targeting an actual release repo still map to that train even if tagged architecture-dx.
+    fw_ticket = Ticket(
+        number=1713,
+        title="Refactor ultimoco build",
+        body="",
+        labels=["domain:architecture-dx", "type:chore"],
+        target_repo="ultimoco",
+    )
+    assert KanbanEngine._infer_ticket_trains(ctx, fw_ticket) == ["firmware"]

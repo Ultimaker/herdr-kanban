@@ -770,10 +770,17 @@ class KanbanEngine:
             )
             if repo_match or domain_match:
                 matched.append(tid)
-        if not matched:
-            for tid, spec in trains_cfg.items():
-                if any(kw.lower() in combined for kw in spec.keywords if kw):
-                    matched.append(tid)
+        if matched:
+            return matched
+        excluded_domains = {
+            (d.lower() if ":" in d else f"domain:{d.lower()}")
+            for d in ctx.board.release_exclude_domains
+        }
+        if excluded_domains and (labels & excluded_domains):
+            return []
+        for tid, spec in trains_cfg.items():
+            if any(kw.lower() in combined for kw in spec.keywords if kw):
+                matched.append(tid)
         return matched or [next(iter(trains_cfg))]
 
     def serialize_ticket_for_board(

@@ -189,6 +189,7 @@ class BoardConfig:
     facets: dict[str, FacetSpec] = field(default_factory=dict)
     release_label_prefix: str = "release:"
     release_baseline_label: str = "release:baseline"
+    release_exclude_domains: list[str] = field(default_factory=list)
     release_trains: dict[str, ReleaseTrainSpec] = field(default_factory=dict)
     trusted_authors: list[str] = field(default_factory=list)
     columns: dict[str, str] = field(
@@ -270,6 +271,7 @@ class BoardConfig:
 
         release_label_prefix = "release:"
         release_baseline_label = "release:baseline"
+        release_exclude_domains: list[str] = []
         trains_map: dict[str, ReleaseTrainSpec] = {}
         releases_raw = data.get("releases")
         if isinstance(releases_raw, dict):
@@ -279,6 +281,9 @@ class BoardConfig:
             bl = str(releases_raw.get("baseline_label") or f"{release_label_prefix}baseline").strip()
             if bl:
                 release_baseline_label = bl
+            release_exclude_domains = [
+                str(d).strip() for d in (releases_raw.get("exclude_domains") or []) if str(d).strip()
+            ]
             raw_trains = releases_raw.get("trains")
             if isinstance(raw_trains, dict):
                 for tid, tentry in raw_trains.items():
@@ -326,6 +331,7 @@ class BoardConfig:
             facets=facets_map,
             release_label_prefix=release_label_prefix,
             release_baseline_label=release_baseline_label,
+            release_exclude_domains=release_exclude_domains,
             release_trains=trains_map,
             trusted_authors=[str(u).strip() for u in (board.get("trusted_authors") or []) if str(u).strip()],
             columns=cols,
@@ -550,6 +556,7 @@ def render_board_config_toml(cfg: BoardConfig) -> str:
         cfg.release_trains
         or cfg.release_label_prefix != "release:"
         or cfg.release_baseline_label != "release:baseline"
+        or cfg.release_exclude_domains
     ):
         lines.extend(
             [
@@ -559,6 +566,9 @@ def render_board_config_toml(cfg: BoardConfig) -> str:
                 f"baseline_label = {_toml_quote(cfg.release_baseline_label)}",
             ]
         )
+        if cfg.release_exclude_domains:
+            excl = ", ".join(_toml_quote(d) for d in cfg.release_exclude_domains)
+            lines.append(f"exclude_domains = [{excl}]")
         for tid, tspec in cfg.release_trains.items():
             lines.extend(["", f"[releases.trains.{tid}]"])
             if tspec.name:
